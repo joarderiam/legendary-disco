@@ -1,0 +1,95 @@
+name: Windows RDP via ngrok (v3)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  rdp:
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Show runner user
+        shell: powershell
+        run: |
+          whoami
+          net user
+
+      - name: Enable RDP + set password
+        shell: powershell
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          # If you did not set RDP_PASSWORD secret, use a fallback (not recommended).
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
+            $env:RDP_PASSWORD = "P@ssw0rd!ChangeMe123"
+          }
+
+          # Enable RDP
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0
+
+          # Allow RDP through Windows Firewall
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+
+          # Set password for runneradmin (default admin user on GitHub hosted Windows runners)
+          net user runneradmin $env:RDP_PASSWORD
+
+          Write-Host "RDP enabled."
+          Write-Host "Username: runneradmin"
+          Write-Host "Password: (from secrets.RDP_PASSWORD)"
+
+      - name: Download & install ngrok v3
+        shell: powershell
+        env:
+          NGROK_AUTH: ${{ secrets.NGROK_AUTH }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:NGROK_AUTH)) {
+            throw "Missing NGROK_AUTH secret. Add it in repo Settings → Secrets → Actions."
+          }
+
+          $zip = "$env:TEMP\ngrok.zip"
+          Invoke-WebRequest -Uri "https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-windows-amd64.zip" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath "$env:ProgramFiles\ngrok" -Force
+
+          $ngrok = "$env:ProgramFiles\ngrok\ngrok.exe"
+          & $ngrok config add-authtoken $env:NGROK_AUTH
+
+          Write-Host "ngrok installed: $ngrok"
+          & $ngrok version
+
+      - name: Start ngrok TCP tunnel for RDP (3389)
+        shell: powershell
+        run: |
+          $ngrok = "$env:ProgramFiles\ngrok\ngrok.exe"
+
+          # Start ngrok in background (no new window)
+          Start-Process -FilePath $ngrok -ArgumentList "tcp 3389 --log=stdout" -NoNewWindow
+
+          # Wait for ngrok API to come up and fetch public URL
+          $publicUrl = $null
+          for ($i=0; $i -lt 30; $i++) {
+            try {
+              $tunnels = Invoke-RestMethod -Uri "http://127.0.0.1:4040/api/tunnels" -TimeoutSec 2
+              $publicUrl = ($tunnels.tunnels | Where-Object { $_.proto -eq "tcp" } | Select-Object -First 1).public_url
+              if ($publicUrl) { break }
+            } catch {}
+            Start-Sleep -Seconds 2
+          }
+
+          if (-not $publicUrl) {
+            throw "Could not read ngrok public URL from localhost:4040. Check logs above."
+          }
+
+          Write-Host ""
+          Write-Host "================= RDP CONNECT INFO ================="
+          Write-Host "RDP Address: $publicUrl"
+          Write-Host "Username: runneradmin"
+          Write-Host "Password: set in secrets.RDP_PASSWORD"
+          Write-Host "===================================================="
+          Write-Host ""
+
+      - name: Keep job alive
+        shell: powershell
+        run: |
+          Write-Host "Keeping session alive..."
+          Start-Sleep -Seconds 21600  # 6 hours
